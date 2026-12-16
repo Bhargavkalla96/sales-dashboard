@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Regional Sales Dashboard", layout="wide")
+st.set_page_config(page_title="Executive Regional Sales Dashboard", layout="wide")
 
 REGIONS = ["North", "South", "East", "West"]
 
