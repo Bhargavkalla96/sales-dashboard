@@ -1,11 +1,18 @@
+import json
+import sqlite3
+import urllib.request
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Executive Regional Sales Dashboard", layout="wide")
 
 REGIONS = ["North", "South", "East", "West"]
+DB_PATH = Path(__file__).resolve().parent / "sales.db"
+FX_URL = "https://api.frankfurter.app/latest?from=USD&to=INR"
 
-# Monthly revenue (USD) and order counts by region.
+# Monthly revenue (USD) and order counts by region. Seeded into sales.db.
 SAMPLE_ROWS = [
     ("North", "Jan", 182_400, 410),
     ("North", "Feb", 176_800, 398),
@@ -34,11 +41,32 @@ SAMPLE_ROWS = [
 ]
 
 
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS regional_sales (
+                region TEXT NOT NULL,
+                month TEXT NOT NULL,
+                revenue REAL NOT NULL,
+                orders INTEGER NOT NULL
+            )
+            """
+        )
+        count = conn.execute("SELECT COUNT(*) FROM regional_sales").fetchone()[0]
+        if count == 0:
+            conn.executemany(
+                "INSERT INTO regional_sales (region, month, revenue, orders) VALUES (?, ?, ?, ?)",
+                SAMPLE_ROWS,
+            )
+            conn.commit()
+
+
 @st.cache_data
 def load_sales() -> pd.DataFrame:
-    frame = pd.DataFrame(
-        SAMPLE_ROWS, columns=["region", "month", "revenue", "orders"]
-    )
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        frame = pd.read_sql_query("SELECT * FROM regional_sales", conn)
     frame["month"] = pd.Categorical(
         frame["month"],
         categories=["Jan", "Feb", "Mar", "Apr", "May", "Jun"],
@@ -47,7 +75,17 @@ def load_sales() -> pd.DataFrame:
     return frame
 
 
-def format_currency(value: float) -> str:
+@st.cache_data(ttl=300)
+def fetch_usd_inr() -> float:
+    request = urllib.request.Request(FX_URL, headers={"User-Agent": "sales-dashboard"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.load(response)
+    return float(payload["rates"]["INR"])
+
+
+def format_currency(value: float, currency: str) -> str:
+    if currency == "INR":
+        return f"₹{value:,.0f}"
     return f"${value:,.0f}"
 
 
@@ -64,24 +102,44 @@ def main() -> None:
             options=["All regions", *REGIONS],
             index=0,
         )
+        currency = st.radio("Currency", options=["USD", "INR"], horizontal=True)
+
+    rate = 1.0
+    rate_error = None
+    if currency == "INR":
+        try:
+            rate = fetch_usd_inr()
+        except Exception as exc:
+            rate_error = exc
+            currency = "USD"
+
+    with st.sidebar:
+        if currency == "INR":
+            st.caption(f"Live rate: 1 USD = ₹{rate:,.2f}")
+        elif rate_error is not None:
+            st.warning(f"Could not load the USD to INR rate ({rate_error}). Showing USD.")
 
     filtered = sales if selected == "All regions" else sales[sales["region"] == selected]
+    display = filtered.copy()
+    display["revenue"] = display["revenue"] * rate
 
-    total_revenue = float(filtered["revenue"].sum())
-    total_orders = int(filtered["orders"].sum())
+    total_revenue = float(display["revenue"].sum())
+    total_orders = int(display["orders"].sum())
     avg_order_value = total_revenue / total_orders if total_orders else 0.0
     monthly = (
-        filtered.groupby("month", observed=True)["revenue"].sum().sort_index()
+        display.groupby("month", observed=True)["revenue"].sum().sort_index()
     )
     if len(monthly) >= 2 and monthly.iloc[0] != 0:
         mom_change = (monthly.iloc[-1] - monthly.iloc[-2]) / monthly.iloc[-2] * 100
     else:
         mom_change = 0.0
 
+    money = lambda value: format_currency(value, currency)
+
     kpi_cols = st.columns(4)
-    kpi_cols[0].metric("Total revenue", format_currency(total_revenue))
+    kpi_cols[0].metric("Total revenue", money(total_revenue))
     kpi_cols[1].metric("Orders", f"{total_orders:,}")
-    kpi_cols[2].metric("Avg. order value", format_currency(avg_order_value))
+    kpi_cols[2].metric("Avg. order value", money(avg_order_value))
     kpi_cols[3].metric(
         "Latest month change",
         f"{mom_change:+.1f}%",
@@ -89,7 +147,7 @@ def main() -> None:
     )
 
     by_region = (
-        filtered.groupby("region", observed=True)["revenue"]
+        display.groupby("region", observed=True)["revenue"]
         .sum()
         .reindex(REGIONS)
         .dropna()
@@ -105,18 +163,18 @@ def main() -> None:
 
     with st.expander("Monthly detail"):
         detail = (
-            filtered.pivot_table(
+            display.pivot_table(
                 index="month",
                 columns="region",
                 values="revenue",
                 aggfunc="sum",
                 observed=True,
             )
-            .reindex(columns=[r for r in REGIONS if r in filtered["region"].unique()])
+            .reindex(columns=[r for r in REGIONS if r in display["region"].unique()])
             .fillna(0)
         )
         st.dataframe(
-            detail.style.format("${:,.0f}"),
+            detail.style.format(lambda value: money(value)),
             use_container_width=True,
         )
 
